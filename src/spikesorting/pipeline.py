@@ -75,6 +75,7 @@ __all__ = [
     "setup_probe",
     "preprocess",
     "sort_with_kilosort",
+    "propose_merges",
     "extract_sync",
     "extract_lfp",
     "extract_analog",
@@ -121,6 +122,7 @@ def skip_reason(config: SessionConfig, verb: Any, system: str | None = None) -> 
         "setup_probe",
         "preprocess",
         "sort_with_kilosort",
+        "propose_merges",
         "extract_sync",
         "extract_lfp",
         "extract_analog",
@@ -144,6 +146,12 @@ def skip_reason(config: SessionConfig, verb: Any, system: str | None = None) -> 
             # Utah array. The flag with no spike_file is refused at load, so
             # there is no third answer here -- see _config._reject_sorting_nothing.
             return f"kilosort_on_{system} is false"
+
+    if name == "propose_merges":
+        if system == "blackrock":
+            return "merge suggestions (SLAy) are for Neuropixels only"
+        if not config.neuropixels.slay.propose_merges:
+            return "neuropixels.slay.propose_merges is false"
 
     if name == "extract_lfp":
         if system == "blackrock":
@@ -1583,6 +1591,97 @@ def sort_with_kilosort(
     return result
 
 
+@dataclass
+class MergeProposals:
+    """The clusters :func:`propose_merges` suggests merging, group by group."""
+
+    results_dir: Path
+    groups: list[list[int]]
+    #: How many pairs were similar and close enough to be scored.
+    n_scored: int
+
+    def summary(self) -> str:
+        if not self.groups:
+            return f"no merges suggested ({self.n_scored} pairs scored) -> {self.results_dir}"
+        n_clusters = sum(len(g) for g in self.groups)
+        return (
+            f"{len(self.groups)} merges suggested, {n_clusters} clusters "
+            f"({self.n_scored} pairs scored): column 'slay' in Phy -> {self.results_dir}"
+        )
+
+
+#: What :func:`propose_merges` writes: two columns for Phy, and the record.
+_SLAY_COLUMNS = ("slay", "slay_score")
+
+
+def propose_merges(config: SessionConfig, system: str) -> MergeProposals | None:
+    """Label clusters that look like one split unit, for Phy. Merges nothing.
+
+    Runs SLAy (SpikeInterface's version) on the Kilosort output already in
+    ``<system>_dir/<export_folder_name>/`` and writes, beside it,
+    ``cluster_slay.tsv`` and ``cluster_slay_score.tsv`` -- which Phy shows as two
+    more columns -- and ``slay.json``, the settings and every pair scored.
+    Neither column is ``group``, so labels and the export are unaffected.
+
+    Needs no recording and no GPU, so it runs on any earlier sorting, but only
+    one whose clusters Phy has not merged or split: after that the ids no longer
+    name Kilosort's templates. Running again replaces the last suggestions.
+
+    ``None`` when ``neuropixels.slay.propose_merges`` is false, and for Blackrock.
+    """
+    _check(system)
+    if skip_reason(config, propose_merges, system):
+        return None
+
+    from dataclasses import asdict
+    from datetime import datetime
+    from importlib.metadata import version
+
+    from . import _slay
+
+    results_dir = config.paths.sorted_for(system)
+    needed = ("spike_times.npy", "spike_clusters.npy", "spike_templates.npy", "templates.npy")
+    missing = [name for name in needed if not (results_dir / name).exists()]
+    if missing:
+        raise FileNotFoundError(
+            f"no finished sorting in {results_dir} (missing {', '.join(missing)}): sort first"
+        )
+    problem = _slay.untouched_problem(results_dir)
+    if problem:
+        raise ValueError(
+            f"cannot suggest merges for {results_dir}: {problem}. Suggestions are "
+            "made before curation; re-sort to get them"
+        )
+
+    spec = config.neuropixels.slay
+    pairs = _slay.compute_pair_scores(
+        results_dir,
+        min_similarity=spec.min_similarity,
+        max_distance_um=spec.max_distance_um,
+        ccg_weight=spec.ccg_weight,
+        refractory_weight=spec.refractory_weight,
+    )
+    groups = _slay.group_pairs(pairs, spec.score_threshold)
+    rows = _slay.label_clusters(groups, pairs)
+
+    for column, position in zip(_SLAY_COLUMNS, (1, 2)):
+        path = results_dir / f"cluster_{column}.tsv"
+        path.unlink(missing_ok=True)
+        if rows:  # no suggestion, no column
+            lines = [f"cluster_id\t{column}", *(f"{row[0]}\t{row[position]}" for row in rows)]
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    settings = {k: v for k, v in asdict(spec).items() if k != "propose_merges"}
+    (results_dir / "slay.json").write_text(json.dumps({
+        "created": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "spikeinterface": version("spikeinterface"),
+        "settings": {**settings, "ccg_window_ms": _slay.CCG_WINDOW_MS,
+                     "ccg_bin_ms": _slay.CCG_BIN_MS},
+        "groups": groups,
+        "pairs": pairs,
+    }, indent=2), encoding="utf-8")
+    return MergeProposals(results_dir=results_dir, groups=groups, n_scored=len(pairs))
+
+
 def _sort_timing(
     config: SessionConfig,
     system: str,
@@ -1690,7 +1789,7 @@ def _work_dir(config: SessionConfig, system: str) -> Path | None:
 
 
 _PREVIOUS_CURATION = (
-    ".phy", "phy.log", "cluster_*.tsv",
+    ".phy", "phy.log", "cluster_*.tsv", "slay.json",
     # drift figures of the old sort: Kilosort's own (nblocks > 0) and the ones
     # copied from preprocessed/motion_<preset>/ (a SpikeInterface preset) -- a re-sort
     # that makes neither must not leave the old ones describing it

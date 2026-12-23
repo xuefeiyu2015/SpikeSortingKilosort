@@ -157,6 +157,13 @@ neuropixels:
                          #   For chewing/licking/cable artifacts -- see "Preprocessing"
     phase_shift: true    # ADC multiplexing correction (CatGT tshift)
     motion: dredge       # DREDge, before Kilosort; or medicine (pip install medicine-neuro), dredge_fast, ..., null -- see "Preprocessing"
+  slay:                  # which clusters to suggest merging in Phy -- see "Merge suggestions"
+    propose_merges: false    # true = after every sort; --slay runs it on a sorting already there
+    min_similarity: 0.4      # template similarity (0-1) a pair needs to be scored at all
+    max_distance_um: 100     # between the two peak channels
+    score_threshold: 0.5     # suggest above this; higher = fewer suggestions
+    ccg_weight: 0.25         # what cross-correlogram structure adds to the score
+    refractory_weight: 1.0   # what a refractory violation takes away
   kilosort:                    # every Kilosort parameter, stated -- see "Kilosort settings"
     # ---- this session ----
     bad_channels: []             # dead sites, as recording channel numbers -- see "Bad channels"
@@ -590,6 +597,19 @@ kilosort: {}
 #   one of these (cluster_init_seed, max_cluster_subset, batch_downsampling are
 #   recent), the sort stops at once naming it: delete that line.
 #   `run_sorting_pipeline.py --dry-run` makes the same check without a GPU.
+#
+# Merge suggestions
+#   slay runs SLAy (Koukuntla et al. 2025, SpikeInterface's version) on
+#   Kilosort's output and labels clusters that look like one unit split in two:
+#   the same m01, m02, ... in Phy's "slay" column, with the score beside it.
+#   Nothing is merged, and the good/mua/noise labels and the export are
+#   unaffected. On a sorting that already exists, without sorting again:
+#     python run_sorting_pipeline.py --config <session> --slay
+#   Run it before merging or splitting in Phy (after that it refuses), with Phy
+#   closed: Phy reads the column when it opens. A new run replaces the last one.
+#     score = similarity + ccg_weight * ccg - refractory_weight * refractory
+#   slay.json beside the sorting lists every pair scored, near misses included,
+#   which is what to look at when choosing score_threshold.
 #
 # Sync channels
 #   sync_1hz_input / burst_input are the analog inputs the cables go into, as

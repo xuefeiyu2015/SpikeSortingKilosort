@@ -39,6 +39,7 @@ __all__ = [
     "BlackrockSpec",
     "NeuropixelsSpec",
     "PreprocessSpec",
+    "SlaySpec",
     "OutputPaths",
     "SessionConfig",
     "load_machine",
@@ -369,6 +370,50 @@ NEUROPIXELS_PREPROCESS = PreprocessSpec()
 BLACKROCK_PREPROCESS = PreprocessSpec(method="spikeinterface", phase_shift=False)
 
 
+@dataclass(frozen=True)
+class SlaySpec:
+    """Merge suggestions (SLAy) for Phy: ``pipeline.propose_merges``.
+
+    A suggestion is a label in Phy and nothing more -- no spike changes cluster.
+    """
+
+    #: Suggest after every sort. ``--slay`` turns it on for one run, on a
+    #: sorting that already exists.
+    propose_merges: bool = False
+    #: Template similarity (0-1) a pair needs before it is scored at all.
+    min_similarity: float = 0.4
+    #: Peak channels farther apart than this are never one unit.
+    max_distance_um: float = 100.0
+    #: Pairs scoring above this are suggested.
+    score_threshold: float = 0.5
+    #: What the cross-correlogram's structure adds, and what a refractory
+    #: violation takes away (SLAy's k1 and k2).
+    ccg_weight: float = 0.25
+    refractory_weight: float = 1.0
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "SlaySpec":
+        data = data or {}
+        wanted = data.get("propose_merges", cls.propose_merges)
+        if not isinstance(wanted, bool):
+            raise ValueError(
+                f"neuropixels.slay.propose_merges must be true or false, got {wanted!r}"
+            )
+        numbers = {
+            f.name: float(data.get(f.name, f.default))
+            for f in fields(cls) if f.name != "propose_merges"
+        }
+        if not 0 <= numbers["min_similarity"] <= 1:
+            raise ValueError(
+                "neuropixels.slay.min_similarity is a similarity from 0 to 1, "
+                f"got {numbers['min_similarity']:g}"
+            )
+        for name in ("max_distance_um", "ccg_weight", "refractory_weight"):
+            if numbers[name] < 0:
+                raise ValueError(f"neuropixels.slay.{name} cannot be negative")
+        return cls(propose_merges=wanted, **numbers)
+
+
 
 @dataclass(frozen=True)
 class BlackrockSpec:
@@ -540,6 +585,9 @@ class NeuropixelsSpec:
     #: What is done to the signal before Kilosort reads it. One block for every
     #: probe of the session: ``by_probe:`` takes only ``kilosort:``.
     preprocess: PreprocessSpec = field(default_factory=lambda: NEUROPIXELS_PREPROCESS)
+    #: Which clusters to suggest merging in Phy. Neuropixels only: SLAy was made
+    #: for dense probes.
+    slay: SlaySpec = field(default_factory=SlaySpec)
 
     def binaries_by_probe(self) -> dict[int, Path]:
         """``{probe: AP binary}`` for everything this block names.
@@ -595,6 +643,7 @@ class NeuropixelsSpec:
             },
             waveforms=WaveformSpec.from_dict(data.get("waveforms"), WaveformSpec()),
             preprocess=PreprocessSpec.from_dict(data.get("preprocess"), NEUROPIXELS_PREPROCESS),
+            slay=SlaySpec.from_dict(data.get("slay")),
         )
 
 
@@ -1265,6 +1314,7 @@ _BLACKROCK_KEYS = _spec_keys(BlackrockSpec) | {"kilosort"}
 _NEUROPIXELS_KEYS = _spec_keys(NeuropixelsSpec) | {"kilosort"}
 _WAVEFORM_KEYS = _spec_keys(WaveformSpec)
 _PREPROCESS_KEYS = _spec_keys(PreprocessSpec)
+_SLAY_KEYS = _spec_keys(SlaySpec)
 #: All a per-probe block may say. See :attr:`NeuropixelsSpec.by_probe`.
 _BY_PROBE_KEYS = frozenset({"kilosort"})
 
@@ -1339,6 +1389,8 @@ def _reject_unknown_keys(data: dict[str, Any], path: Path) -> None:
         preprocess = block.get("preprocess")
         if isinstance(preprocess, dict):
             scopes.append((f"{system}.preprocess.", preprocess, _PREPROCESS_KEYS))
+        if system == "neuropixels" and isinstance(block.get("slay"), dict):
+            scopes.append((f"{system}.slay.", block["slay"], _SLAY_KEYS))
         # A by_probe: entry takes `kilosort:` and nothing else. Geometry comes
         # from each probe's own .meta and the paths come from the run layout, so
         # a `probe_file:` or `bin_file:` here would be read by nobody.
@@ -1779,10 +1831,14 @@ def _folder_name(value: Any, path: Path) -> str | None:
 def with_overrides(config: SessionConfig, **overrides: Any) -> SessionConfig:
     """Return a copy of ``config`` with fields replaced (CLI flag support).
 
-    ``waveforms=`` is the one nested case: it holds ``WaveformSpec`` keys and is
-    applied to *both* systems, since a flag says what this run should do rather
-    than which band a system recorded.
+    Two are nested. ``waveforms=`` holds ``WaveformSpec`` keys and is applied to
+    *both* systems, since a flag says what this run should do rather than which
+    band a system recorded. ``slay=`` holds ``SlaySpec`` keys, Neuropixels only.
     """
+    slay = overrides.pop("slay", None)
+    if slay:
+        npx = config.neuropixels
+        config = replace(config, neuropixels=replace(npx, slay=replace(npx.slay, **slay)))
     waveforms = overrides.pop("waveforms", None)
     if waveforms:
         config = replace(

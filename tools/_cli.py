@@ -93,6 +93,8 @@ def flag_overrides(args: argparse.Namespace) -> dict[str, object]:
         # Nested: the waveform settings are per system, and a flag applies to
         # this run rather than to one system's band. with_overrides fans it out.
         overrides["waveforms"] = {"export_snippets": True}
+    if getattr(args, "slay", False):
+        overrides["slay"] = {"propose_merges": True}
 
     return overrides
 
@@ -189,13 +191,15 @@ class Runner:
         self.stages: list[dict] = []
 
     def __call__(self, verb, *args, system: str | None = None, label: str | None = None,
-                 config: SessionConfig | None = None, **kwargs):
+                 config: SessionConfig | None = None, optional: bool = False, **kwargs):
         """Run one verb. Returns its value, or None if it was skipped or failed.
 
         ``label`` names the stream in the printed line when that is not simply the
         system -- one probe of a multi-probe run. ``config`` is the config to ask
         for the skip reason, which for a per-probe stage is that probe's own
-        projection rather than the session as a whole.
+        projection rather than the session as a whole. ``optional`` marks an
+        extra whose failure is reported but fails nothing: what came before it
+        is finished and stays usable.
         """
         if self.stopped:
             return None
@@ -215,6 +219,12 @@ class Runner:
         try:
             value = verb(*args, **kwargs)
         except Exception as error:  # a stage that blows up must not hide the rest
+            if optional:
+                self._record(shown, verb, "failed (extra)", time.perf_counter() - started, wall, None)
+                print(f"[!!] {label}  ({_elapsed(time.perf_counter() - started)})\n"
+                      f"       WARNING {type(error).__name__}: {error}\n"
+                      "       an extra: the run carries on without it")
+                return None
             self.failures += 1
             self.last_failed = True
             self._record(shown, verb, "failed", time.perf_counter() - started, wall, None)
