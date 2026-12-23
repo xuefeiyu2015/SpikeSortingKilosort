@@ -361,8 +361,8 @@ def _fake_blackrock(monkeypatch, pulses):
     monkeypatch.setattr(blackrock, "nsx_number", lambda path: 5)
     monkeypatch.setattr(
         blackrock, "stream_for_analog_input",
-        lambda reader, analog_input, frontend: SimpleNamespace(
-            n_segments=1, fs=FS, channel_id=str(frontend + analog_input)
+        lambda reader, analog_input: SimpleNamespace(
+            n_segments=1, fs=FS, channel_id=str(32 + analog_input)
         ),
     )
     monkeypatch.setattr(blackrock, "iter_channel", lambda *a, **k: iter(()))

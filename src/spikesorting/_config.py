@@ -395,21 +395,14 @@ class BlackrockSpec:
     #: ``{OneBox label: analog input}`` -- the n of ``ainp<n>`` each copy is
     #: wired into, as labelled on the NSP, the same numbering as
     #: ``sync_1hz_input``/``burst_input`` (and as ``neuropixels.analog_channels``
-    #: gives XA numbers). Found by ID ``nsp_frontend_channels + n`` and checked
-    #: against the ``ainp<n>`` name, never by place in the file, so an input
-    #: switched off in Central cannot shift the others. Labels match the
+    #: gives XA numbers). Found by the connector pin in the file's header,
+    #: never by place in the file, so an input switched off in Central cannot
+    #: shift the others. Labels match the
     #: OneBox's, which is what pairs the two copies.
     analog_inputs: dict[str, int] = field(default_factory=dict)
-    #: How many front-end (electrode) channels the NSP writing ``sync_file`` has.
-    #: It numbers its analog inputs after them -- ``ainp<n>`` is channel ID
-    #: ``nsp_frontend_channels + n`` -- so 32 puts ainp7 at ID 39, and a
-    #: 128-channel NSP puts it at 135. A property of the rig, not the session.
-    nsp_frontend_channels: int = 32
     #: Which analog input (the n of ``ainp<n>``, as labelled on the NSP) carries
-    #: the 1 Hz wave, and which the 14 s burst. :meth:`channel_id` turns one into
-    #: the ID the ``.ns5`` header lists, and the reader checks that channel is
-    #: named ``ainp<n>``, so a wrong front-end count stops rather than reading
-    #: another channel.
+    #: the 1 Hz wave, and which the 14 s burst. The reader finds the channel by
+    #: its connector pin (``_io.blackrock.stream_for_analog_input``).
     sync_1hz_input: int = 7
     burst_input: int = 8
     #: Rising-edge thresholds, in the units returned by the reader (see io.blackrock).
@@ -438,10 +431,6 @@ class BlackrockSpec:
     #: What is done to the signal before Kilosort reads it.
     preprocess: PreprocessSpec = field(default_factory=lambda: BLACKROCK_PREPROCESS)
 
-    def channel_id(self, analog_input: int) -> int:
-        """The NSP channel ID of analog input ``ainp<analog_input>``."""
-        return self.nsp_frontend_channels + int(analog_input)
-
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "BlackrockSpec":
         for key in ("sync_1hz_input", "burst_input"):
@@ -458,7 +447,6 @@ class BlackrockSpec:
                 str(name): int(number)
                 for name, number in (data.get("analog_inputs") or {}).items()
             },
-            nsp_frontend_channels=int(data.get("nsp_frontend_channels", 32)),
             sync_1hz_input=int(data.get("sync_1hz_input", 7)),
             burst_input=int(data.get("burst_input", 8)),
             sync_threshold=float(data.get("sync_threshold", 2.5)),
@@ -1293,8 +1281,7 @@ _RENAMED = {"cmp_file": "probe_file"}
 #: ``export_groups`` is closest to ``export_figures``, an unrelated switch.
 _SYNC_BY_INPUT = (
     "the .ns5 sync channels are now named by analog input -- sync_1hz_input / "
-    "burst_input (the n of ainp<n>, e.g. 7 and 8) plus nsp_frontend_channels "
-    "(e.g. 32); the channel ID is their sum -- replace the line"
+    "burst_input (the n of ainp<n>, e.g. 7 and 8) -- replace the line"
 )
 _RETIRED = {
     "sync_1hz_channel": _SYNC_BY_INPUT,
@@ -1304,6 +1291,8 @@ _RETIRED = {
     "(the sync inputs' numbering) -- a file saving ainp1..ainp4 in order turns "
     "{eye_x: 0, ...} into {eye_x: 1, ...}; check the .ns2 header's names",
     "burst_channel": _SYNC_BY_INPUT,
+    "nsp_frontend_channels": "analog inputs are now found by the connector pin in "
+    "the .nsX header, so the electrode count is not needed -- delete the line",
     "export_groups": "the export now keeps every cluster not labelled noise in "
     "Phy, so there is nothing to choose -- delete the line",
     "highpass_hz": "waveforms are now read through Kilosort's own preprocessing, which "

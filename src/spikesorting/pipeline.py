@@ -3439,7 +3439,7 @@ def _cycle_from_behaviour(
         onebox = _onebox_analog(config)
         br = analog.open_blackrock_analog(
             brk.analog_file, {n: brk.analog_inputs[n] for n in shared},
-            brk.nsp_frontend_channels, gap_tolerance_ms=brk.gap_tolerance_ms,
+            gap_tolerance_ms=brk.gap_tolerance_ms,
             tolerance_s=config.alignment_tolerance_s,
         )
     except (OSError, ValueError, KeyError) as error:
@@ -4081,7 +4081,7 @@ def _independent_checks(config: SessionConfig) -> list[dict[str, Any]]:
     onebox = _replace(onebox, slope=onebox_map.slope, intercept=onebox_map.intercept)
     try:
         br = analog.open_blackrock_analog(
-            brk.analog_file, brk.analog_inputs, brk.nsp_frontend_channels,
+            brk.analog_file, brk.analog_inputs,
             gap_tolerance_ms=brk.gap_tolerance_ms, tolerance_s=config.alignment_tolerance_s,
         )
     except (OSError, ValueError, KeyError) as error:
@@ -4175,7 +4175,7 @@ def _sync_figure_data(config: SessionConfig) -> dict[str, Any] | None:
     if onebox is not None and brk.analog_file is not None and brk.analog_inputs:
         try:
             br = analog.open_blackrock_analog(
-                brk.analog_file, brk.analog_inputs, brk.nsp_frontend_channels,
+                brk.analog_file, brk.analog_inputs,
                 gap_tolerance_ms=brk.gap_tolerance_ms, tolerance_s=config.alignment_tolerance_s)
         except (OSError, ValueError, KeyError) as error:
             log.info("sync figure without the .ns2: %s", error)

@@ -60,6 +60,12 @@ def test_the_xcorr_lag_has_the_event_sign_and_sub_sample_accuracy(true_ms):
 # ---------------------------------------------------------------------------
 
 
+def _ext_header(rows):
+    """neo's per-channel NSx header, cut to ``(electrode_id, connector, pin)``."""
+    return np.array(rows, dtype=[
+        ("electrode_id", "u2"), ("physical_connector", "u1"), ("connector_pin", "u1")])
+
+
 class _Reader:
     """The BlackrockRawIO calls a channel lookup and a chunk read make."""
 
@@ -67,11 +73,13 @@ class _Reader:
         self.columns, self.fs, self.t0 = columns, fs, t0
         self.header = {
             "signal_channels": np.array(
-                [(i, f"ainp{k + 1}", "0") for k, i in enumerate(ids)],
+                [(i, f"ainp{k + 1}", "2") for k, i in enumerate(ids)],
                 dtype=[("id", "U8"), ("name", "U16"), ("stream_id", "U4")],
             ),
-            "signal_streams": np.array([("nsx2", "0")], dtype=[("name", "U8"), ("id", "U4")]),
+            "signal_streams": np.array([("nsx2", "2")], dtype=[("name", "U8"), ("id", "U4")]),
         }
+        self._nsx_ext_header = {2: _ext_header(
+            [(int(i), 9, k + 1) for k, i in enumerate(ids)])}
         self.n = next(iter(columns.values())).size
 
     def segment_count(self, block_index=0):
@@ -94,42 +102,65 @@ class _Reader:
         return raw.astype(dtype)
 
 
-def _sync_ns5(ids, names):
+def _nsx(channels):
+    """A reader over ``(id, name, connector, pin)`` rows, as an NSx header lists them."""
+    ids = [str(row[0]) for row in channels]
     reader = _Reader({i: np.zeros(10) for i in ids}, ids, BR_FS, 0.0)
-    reader.header["signal_channels"]["name"] = names
+    reader.header["signal_channels"]["name"] = [row[1] for row in channels]
+    reader._nsx_ext_header = {2: _ext_header(
+        [(row[0], row[2], row[3]) for row in channels])}
     return reader
 
 
-def test_an_analog_input_is_found_by_the_id_the_front_end_count_gives_it():
-    # A 32-channel NSP saving only ainp7 and ainp8: IDs 39 and 40.
-    reader = _sync_ns5(["39", "40"], ["ainp7", "ainp8"])
-    assert blackrock.stream_for_analog_input(reader, 7, 32).channel_id == "39"
-    assert blackrock.stream_for_analog_input(reader, 8, 32).channel_name == "ainp8"
+@pytest.mark.parametrize("before", [16, 32, 128])
+def test_an_analog_input_is_found_by_its_pin_whatever_id_the_nsp_gave_it(before):
+    # ainp7 and ainp8 as three of the lab's own setups number them.
+    reader = _nsx([(before + 7, "ainp7", 9, 7), (before + 8, "ainp8", 9, 8)])
+    assert blackrock.stream_for_analog_input(reader, 7).channel_id == str(before + 7)
+    assert blackrock.stream_for_analog_input(reader, 8).channel_name == "ainp8"
 
 
-def test_a_wrong_front_end_count_stops_and_names_the_right_one():
-    reader = _sync_ns5(["39", "40"], ["ainp7", "ainp8"])
-    # 128 would put ainp7 at 135, which this file does not have.
-    with pytest.raises(KeyError, match="nsp_frontend_channels is 32"):
-        blackrock.stream_for_analog_input(reader, 7, 128)
-    # 33 lands on an ID that exists (40) -- but it is ainp8, not ainp7.
-    with pytest.raises(KeyError, match="is ainp8, not ainp7.*nsp_frontend_channels is 32"):
-        blackrock.stream_for_analog_input(reader, 7, 33)
+def test_a_renamed_input_is_still_found_by_its_pin():
+    reader = _nsx([(17, "EyeX", 9, 1), (18, "EyeY", 9, 2), (19, "Pupil", 9, 3)])
+    stream = blackrock.stream_for_analog_input(reader, 3)
+    assert (stream.channel_id, stream.channel_name) == ("19", "Pupil")
 
 
 def test_an_input_switched_off_does_not_shift_the_others():
     # The .ns2 saves ainp1, ainp3, ainp4 (ainp2 off): photodiode on ainp4 is the
     # third channel in the file, and a position would have read pupil instead.
-    reader = _sync_ns5(["33", "35", "36"], ["ainp1", "ainp3", "ainp4"])
-    stream = blackrock.stream_for_analog_input(reader, 4, 32)
+    reader = _nsx([(33, "ainp1", 9, 1), (35, "ainp3", 9, 3), (36, "ainp4", 9, 4)])
+    stream = blackrock.stream_for_analog_input(reader, 4)
     assert (stream.channel_id, stream.channel_name) == ("36", "ainp4")
 
 
-def test_an_analog_input_never_falls_back_to_a_position():
-    # A bare 1 used to resolve to position 1 -- the second saved channel.
-    reader = _sync_ns5(["39", "40"], ["ainp7", "ainp8"])
-    with pytest.raises(KeyError, match="no channel is named ainp1"):
-        blackrock.stream_for_analog_input(reader, 1, 0)
+def test_an_electrode_on_the_same_pin_is_not_an_analog_input():
+    # Every bank numbers its pins from 1, so the connector has to match too.
+    reader = _nsx([(4, "chan4", 1, 4), (36, "ainp4", 9, 4)])
+    assert blackrock.stream_for_analog_input(reader, 4).channel_id == "36"
+    with pytest.raises(KeyError, match="ainp4 is not in this file"):
+        blackrock.stream_for_analog_input(_nsx([(4, "chan4", 1, 4)]), 4)
+
+
+def test_an_input_the_file_did_not_save_stops_and_lists_what_it_has():
+    reader = _nsx([(39, "ainp7", 9, 7), (40, "ainp8", 9, 8)])
+    with pytest.raises(KeyError, match=r"ainp1 is not in this file.*39 \(ainp7"):
+        blackrock.stream_for_analog_input(reader, 1)
+
+
+def test_a_name_that_contradicts_the_pin_stops():
+    reader = _nsx([(39, "ainp8", 9, 7)])
+    with pytest.raises(KeyError, match="named ainp8"):
+        blackrock.stream_for_analog_input(reader, 7)
+
+
+def test_a_header_without_pins_is_read_by_exact_name_only():
+    # Spec 2.1 lists electrode IDs and nothing about connectors.
+    reader = _nsx([(39, "ainp7", 9, 7), (40, "sync", 9, 8)])
+    reader._nsx_ext_header = {2: np.array([(39,), (40,)], dtype=[("electrode_id", "u2")])}
+    assert blackrock.stream_for_analog_input(reader, 7).channel_id == "39"
+    with pytest.raises(KeyError, match="ainp8 is not in this file"):
+        blackrock.stream_for_analog_input(reader, 8)
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +196,7 @@ def _session(tmp_path, stamped_slope):
         f"blackrock_dir: '{tmp_path / 'br'}'\nneuropixels_dir: '{npx_dir}'\n"
         "blackrock:\n  sync_file: '{blackrock_dir}/NSP_001.ns5'\n"
         "  analog_file: '{blackrock_dir}/NSP_001.ns2'\n"
-        "  analog_inputs: {eye_x: 1, photodiode: 4}\n  nsp_frontend_channels: 128\n"
+        "  analog_inputs: {eye_x: 1, photodiode: 4}\n"
         "neuropixels:\n  bin_file: '{neuropixels_dir}/run_g0_t0.imec0.ap.bin'\n"
         "  analog_channels: {eye_x: 1, photodiode: 4}\n",
         encoding="utf-8",
@@ -208,8 +239,8 @@ def _session(tmp_path, stamped_slope):
 
 
 def _open_with(reader):
-    def fake_open(path, inputs, frontend_channels, gap_tolerance_ms=None, tolerance_s=None):
-        streams = {name: blackrock.stream_for_analog_input(reader, n, frontend_channels)
+    def fake_open(path, inputs, gap_tolerance_ms=None, tolerance_s=None):
+        streams = {name: blackrock.stream_for_analog_input(reader, n)
                    for name, n in inputs.items()}
         time_map = blackrock.NspTimeMap(
             (blackrock.NspSegment(0, reader.n, BR_PERIOD, T0, 0.0),), BR_FS, "3.0", True
@@ -604,7 +635,7 @@ def _two_probe_session(tmp_path):
         f"blackrock_dir: '{tmp_path / 'br'}'\nneuropixels_dir: '{run}'\n"
         "blackrock:\n  sync_file: '{blackrock_dir}/NSP_001.ns5'\n"
         "  analog_file: '{blackrock_dir}/NSP_001.ns2'\n"
-        "  analog_inputs: {eye_x: 1, photodiode: 4}\n  nsp_frontend_channels: 128\n"
+        "  analog_inputs: {eye_x: 1, photodiode: 4}\n"
         "neuropixels:\n  bin_files:\n"
         "    - '{neuropixels_dir}/run_g0_imec0/run_g0_t0.imec0.ap.bin'\n"
         "    - '{neuropixels_dir}/run_g0_imec1/run_g0_t0.imec1.ap.bin'\n"

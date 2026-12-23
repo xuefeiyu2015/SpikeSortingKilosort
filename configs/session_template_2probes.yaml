@@ -68,8 +68,6 @@ blackrock:
   # synchronization as an independent check -- see "OneBox analog".
   analog_file: "{blackrock_dir}/NSP-Athos_001.ns2"
   analog_inputs: {eye_x: 1, eye_y: 2, pupil: 3, photodiode: 4}   # ainp<n> on the NSP
-  nsp_frontend_channels: 32   # electrode channels on this NSP: its analog inputs
-                              # are numbered after them -- see "Sync channels"
   probe_file: null       # ...so no channel map is needed, or looked for
   # ...and no kilosort: block either: those settings describe how to sort an
   # array that is not in this session.
@@ -629,13 +627,11 @@ kilosort: {}
 #
 # Sync channels
 #   sync_1hz_input / burst_input are the analog inputs the cables go into, as
-#   labelled on the NSP: ainp7 -> 7. The .ns5 header lists each channel by an
-#   ID, and the NSP numbers its analog inputs after its front-end (electrode)
-#   channels, so the ID is nsp_frontend_channels + input: ainp7 is 39 on a
-#   32-channel NSP and 135 on a 128-channel one. The count is a property of the
-#   rig, not the session. The reader also checks that the channel with that ID
-#   is named ainp<n>, so a wrong count stops with the count the file implies
-#   rather than reading another channel.
+#   labelled on the NSP: ainp7 -> 7. The file's header gives the connector pin of
+#   each channel, which is that number, so nothing else has to be stated: not
+#   the channel ID (ainp7 is 39 on a 32-channel NSP and 135 on a 128-channel
+#   one), and not the name, which can be changed in Central. An input the file
+#   did not save stops the run and lists the ones it has.
 #   analog_inputs (the .ns2 copies of the OneBox channels) are numbered the
 #   same way and found the same way, never by their place in the file: an
 #   input switched off in Central would otherwise shift every one after it.
