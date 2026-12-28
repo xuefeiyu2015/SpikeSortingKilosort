@@ -6,6 +6,7 @@ The scores themselves are SpikeInterface's; these tests stand in for them.
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,16 @@ from spikesorting import _config as cfg
 from spikesorting import _slay, pipeline
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def _own_logging():
+    """The driver takes over the ``spikesorting`` logger; give it back after."""
+    log = logging.getLogger("spikesorting")
+    before = log.handlers[:], log.level, log.propagate
+    yield
+    log.handlers[:], log.propagate = before[0], before[2]
+    log.setLevel(before[1])
 
 
 def _pair(a, b, score):
@@ -135,8 +146,13 @@ def test_no_sorting_says_to_sort_first(tmp_path):
         ss.propose_merges(_session(tmp_path), "neuropixels")
 
 
-def test_it_is_off_by_default_and_neuropixels_only(tmp_path):
-    session = _session(tmp_path, slay="{}")
+def test_it_suggests_but_does_not_merge_by_default(tmp_path):
+    spec = _session(tmp_path, slay="{}").neuropixels.slay
+    assert spec.propose_merges is True and spec.auto_merge is False
+
+
+def test_it_can_be_turned_off_and_is_neuropixels_only(tmp_path):
+    session = _session(tmp_path, slay="{propose_merges: false}")
     assert ss.propose_merges(session, "neuropixels") is None
     assert "propose_merges is false" in ss.skip_reason(session, ss.propose_merges, "neuropixels")
     assert ss.propose_merges(session, "blackrock") is None
@@ -150,6 +166,88 @@ def test_a_resort_clears_the_suggestions(tmp_path):
     assert not list(folder.glob("*slay*"))
 
 
+# -- auto_merge -------------------------------------------------------------
+
+
+AUTO = "{auto_merge: true}"
+
+
+def _mergeable(session):
+    folder = _sorting(session)
+    np.save(folder / "spike_times.npy", np.array([0, 3000, 6000, 9000, 12000, 12005]))
+    (folder / "params.py").write_text("sample_rate = 30000.0\n")
+    (folder / "cluster_KSLabel.tsv").write_text("cluster_id\tKSLabel\n0\tgood\n1\tgood\n2\tmua\n")
+    return folder
+
+
+def test_a_merge_takes_the_next_id_and_leaves_the_input_alone():
+    clusters = np.array([0, 1, 2, 3, 0], dtype=np.int32)
+    merged, replaced = _slay.merge_clusters(clusters, [[0, 2], [1, 3]])
+    assert merged.tolist() == [4, 5, 4, 5, 4] and merged.dtype == np.int32
+    assert replaced == {4: [0, 2], 5: [1, 3]} and clusters.tolist() == [0, 1, 2, 3, 0]
+
+
+def test_a_merged_cluster_matches_another_only_through_every_member():
+    pairs = [_pair(0, 1, 0.9), _pair(0, 2, 0.8), _pair(1, 2, 0.6), _pair(1, 3, 0.8)]
+    assert _slay.collapse_pairs(pairs, {4: [0, 1]}) == [_pair(2, 4, 0.6)]    # 0-3 never scored
+    assert _slay.collapse_pairs(pairs, {}) == [
+        _pair(0, 1, 0.9), _pair(0, 2, 0.8), _pair(1, 3, 0.8), _pair(1, 2, 0.6)]
+
+
+def test_spikes_both_halves_caught_are_counted():
+    samples, clusters = np.array([0, 5, 100, 103, 200, 204]), np.array([1, 2, 1, 1, 2, 3])
+    assert _slay.count_coincident(samples, clusters, [1, 2], 30000.0) == 1
+
+
+def test_auto_merge_merges_the_sure_pairs_and_suggests_the_rest(tmp_path, monkeypatch):
+    session = _session(tmp_path, slay=AUTO)
+    folder = _mergeable(session)
+    monkeypatch.setattr(_slay, "compute_pair_scores", lambda *a, **k: [
+        _pair(0, 1, 0.9), _pair(0, 2, 0.6), _pair(1, 2, 0.55)])
+    result = ss.propose_merges(session, "neuropixels")
+
+    assert np.load(folder / "spike_clusters.npy").tolist() == [4, 4, 2, 3, 4, 4]
+    assert np.load(folder / "spike_templates.npy").tolist() == [0, 1, 2, 3, 0, 1]
+    assert not list(folder.glob("*.partial"))
+    assert result.merged == {4: [0, 1]} and result.groups == [[2, 4]]
+    assert "MERGED 2 clusters into 1" in result.summary()
+    assert (folder / "cluster_slay.tsv").read_text() == "cluster_id\tslay\n2\tm01\n4\tm01\n"
+    record = json.loads((folder / "slay.json").read_text())
+    assert record["merged"] == [
+        {"cluster": 4, "replaces": [0, 1], "n_spikes": 4, "n_coincident": 1}]
+    assert len(record["pairs"]) == 3
+
+    # The export reads it as it reads a Phy merge: one unlabelled unit, kept.
+    from spikesorting._export.curated import load_phy_results, select_units
+    from spikesorting._export.final import template_for_unit
+    phy = load_phy_results(folder)
+    assert select_units(phy).tolist() == [2, 3, 4] and 4 not in phy.labels
+    assert template_for_unit(phy, 4) in (0, 1)
+
+    with pytest.raises(ValueError, match="or by slay.auto_merge"):    # not twice
+        ss.propose_merges(session, "neuropixels")
+
+
+def test_auto_merge_with_no_sure_pair_changes_no_cluster(tmp_path, monkeypatch):
+    session = _session(tmp_path, slay=AUTO)
+    folder = _mergeable(session)
+    before = (folder / "spike_clusters.npy").read_bytes()
+    monkeypatch.setattr(_slay, "compute_pair_scores", lambda *a, **k: [_pair(0, 1, 0.6)])
+    result = ss.propose_merges(session, "neuropixels")
+    assert result.merged == {} and result.groups == [[0, 1]]
+    assert (folder / "spike_clusters.npy").read_bytes() == before
+
+
+def test_auto_merge_refuses_a_sorting_labelled_in_phy(tmp_path):
+    session = _session(tmp_path, slay=AUTO)
+    folder = _mergeable(session)
+    before = (folder / "spike_clusters.npy").read_bytes()
+    (folder / "cluster_group.tsv").write_text("cluster_id\tgroup\n0\tnoise\n")
+    with pytest.raises(ValueError, match="already labelled in Phy"):
+        ss.propose_merges(session, "neuropixels")
+    assert (folder / "spike_clusters.npy").read_bytes() == before
+
+
 # -- config -----------------------------------------------------------------
 
 
@@ -158,6 +256,9 @@ def test_a_resort_clears_the_suggestions(tmp_path):
     ("{propose_merges: 1}", "true or false"),
     ("{min_similarity: 40}", "0 to 1"),
     ("{max_distance_um: -5}", "cannot be negative"),
+    ("{auto_merge: 1}", "auto_merge must be true or false"),
+    ("{propose_merges: false, auto_merge: true}", "propose_merges is false"),
+    ("{auto_merge: true, auto_merge_threshold: 0.4}", "below score_threshold"),
 ])
 def test_a_bad_slay_block_stops_at_load(tmp_path, block, message):
     with pytest.raises(ValueError, match=message):
@@ -187,7 +288,7 @@ def _driver():
 
 
 def test_the_flag_runs_only_the_suggestions(tmp_path, monkeypatch, capsys):
-    session = _session(tmp_path, slay="{score_threshold: 0.7}")    # off in the file
+    session = _session(tmp_path, slay="{propose_merges: false, score_threshold: 0.7}")
     _sorting(session)
     monkeypatch.setattr(_slay, "compute_pair_scores", lambda *a, **k: [_pair(1, 3, 0.8)])
 

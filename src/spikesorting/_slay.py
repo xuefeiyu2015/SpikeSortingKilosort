@@ -1,4 +1,4 @@
-"""Suggest which clusters are one split unit (SLAy), without merging any.
+"""Find clusters that are one split unit (SLAy), and merge them when asked to.
 
 SLAy (Koukuntla et al. 2025) scores a pair of clusters as::
 
@@ -23,12 +23,18 @@ from typing import Any
 
 import numpy as np
 
-__all__ = ["untouched_problem", "compute_pair_scores", "group_pairs", "label_clusters"]
+__all__ = [
+    "untouched_problem", "compute_pair_scores", "group_pairs", "label_clusters",
+    "merge_clusters", "collapse_pairs", "count_coincident",
+]
 
 #: The cross-correlogram the scores are read from, as SLAy recommends (0.5-2 ms
 #: bins). Recorded in slay.json.
 CCG_WINDOW_MS = 100.0
 CCG_BIN_MS = 1.0
+#: Spikes of two merged clusters closer than this are one spike found twice --
+#: Kilosort's own ``duplicate_spike_ms``. Counted, never removed.
+COINCIDENT_MS = 0.25
 
 
 def untouched_problem(results_dir: str | Path) -> str | None:
@@ -43,7 +49,10 @@ def untouched_problem(results_dir: str | Path) -> str | None:
     clusters = np.load(results_dir / "spike_clusters.npy").reshape(-1)
     templates = np.load(results_dir / "spike_templates.npy").reshape(-1)
     if not np.array_equal(clusters, templates):
-        return "clusters were already merged or split in Phy, so they no longer match Kilosort's templates"
+        return (
+            "clusters were already merged or split in Phy, or by slay.auto_merge, so they "
+            "no longer match Kilosort's templates"
+        )
     n_templates = np.load(results_dir / "templates.npy", mmap_mode="r").shape[0]
     if not np.array_equal(np.unique(clusters), np.arange(n_templates)):
         return f"its cluster ids are not 0..{n_templates - 1}, one per template"
@@ -166,3 +175,54 @@ def label_clusters(
             )
             rows.append((cluster, f"m{number:0{width}d}", round(score, 3)))
     return sorted(rows)
+
+
+def merge_clusters(
+    spike_clusters: np.ndarray, groups: list[list[int]]
+) -> tuple[np.ndarray, dict[int, list[int]]]:
+    """``(new spike_clusters, {new id: the clusters it replaces})``.
+
+    What a Phy merge does: the merged unit gets the next unused id, so an id
+    never means two things. The input is not changed.
+    """
+    merged = np.array(spike_clusters)
+    first = int(merged.max()) + 1 if merged.size else 0
+    replaced = {first + n: list(group) for n, group in enumerate(groups)}
+    for cluster, members in replaced.items():
+        merged[np.isin(spike_clusters, members)] = cluster
+    return merged, replaced
+
+
+def collapse_pairs(
+    pairs: list[dict[str, Any]], replaced: dict[int, list[int]]
+) -> list[dict[str, Any]]:
+    """The pairs as they stand after a merge, best first.
+
+    A merged cluster is as good a match for another as its *worst* member, and
+    no match when some member was never scored against it -- the every-member
+    rule of :func:`group_pairs`. Pairs inside one merged cluster are gone.
+    """
+    new_id = {old: new for new, members in replaced.items() for old in members}
+    scores: dict[tuple[int, int], list[float]] = {}
+    for pair in pairs:
+        a, b = sorted(new_id.get(c, c) for c in pair["clusters"])
+        if a != b:
+            scores.setdefault((a, b), []).append(pair["score"])
+    kept = [
+        {"clusters": [a, b], "score": min(found)}
+        for (a, b), found in scores.items()
+        if len(found) == len(replaced.get(a, [a])) * len(replaced.get(b, [b]))
+    ]
+    return sorted(kept, key=lambda p: (-p["score"], p["clusters"]))
+
+
+def count_coincident(
+    spike_samples: np.ndarray, spike_clusters: np.ndarray, members: list[int], fs: float
+) -> int:
+    """Consecutive spikes of ``members``, from two different ones, that fall
+    within ``COINCIDENT_MS``: spikes the merged unit would count twice."""
+    mine = np.isin(spike_clusters, members)
+    samples, clusters = np.asarray(spike_samples)[mine], np.asarray(spike_clusters)[mine]
+    order = np.argsort(samples, kind="stable")
+    gaps = np.diff(samples[order].astype(np.int64))
+    return int(((gaps <= COINCIDENT_MS * fs / 1000) & (np.diff(clusters[order]) != 0)).sum())

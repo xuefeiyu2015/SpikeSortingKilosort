@@ -47,7 +47,7 @@ import ast
 import json
 import logging
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -1599,13 +1599,19 @@ class MergeProposals:
     groups: list[list[int]]
     #: How many pairs were similar and close enough to be scored.
     n_scored: int
+    #: What ``slay.auto_merge`` merged: new cluster id -> the ones it replaced.
+    merged: dict[int, list[int]] = field(default_factory=dict)
 
     def summary(self) -> str:
+        done = ""
+        if self.merged:
+            n_before = sum(len(members) for members in self.merged.values())
+            done = f"MERGED {n_before} clusters into {len(self.merged)} (see slay.json); "
         if not self.groups:
-            return f"no merges suggested ({self.n_scored} pairs scored) -> {self.results_dir}"
+            return f"{done}no merges suggested ({self.n_scored} pairs scored) -> {self.results_dir}"
         n_clusters = sum(len(g) for g in self.groups)
         return (
-            f"{len(self.groups)} merges suggested, {n_clusters} clusters "
+            f"{done}{len(self.groups)} merges suggested, {n_clusters} clusters "
             f"({self.n_scored} pairs scored): column 'slay' in Phy -> {self.results_dir}"
         )
 
@@ -1615,13 +1621,21 @@ _SLAY_COLUMNS = ("slay", "slay_score")
 
 
 def propose_merges(config: SessionConfig, system: str) -> MergeProposals | None:
-    """Label clusters that look like one split unit, for Phy. Merges nothing.
+    """Label clusters that look like one split unit, for Phy.
 
     Runs SLAy (SpikeInterface's version) on the Kilosort output already in
     ``<system>_dir/<export_folder_name>/`` and writes, beside it,
     ``cluster_slay.tsv`` and ``cluster_slay_score.tsv`` -- which Phy shows as two
     more columns -- and ``slay.json``, the settings and every pair scored.
     Neither column is ``group``, so labels and the export are unaffected.
+
+    Merges nothing unless ``neuropixels.slay.auto_merge`` is true. Then the
+    groups scoring above ``auto_merge_threshold`` are merged the way Phy does
+    it -- a new cluster id in ``spike_clusters.npy``, no label -- and what is
+    left is suggested. ``slay.json`` lists each merge; Kilosort's own clusters
+    stay in ``spike_templates.npy``, so copying that over ``spike_clusters.npy``
+    undoes them all. A sorting already labelled in Phy is not merged: the
+    labels name clusters that would be gone.
 
     Needs no recording and no GPU, so it runs on any earlier sorting, but only
     one whose clusters Phy has not merged or split: after that the ids no longer
@@ -1654,6 +1668,16 @@ def propose_merges(config: SessionConfig, system: str) -> MergeProposals | None:
         )
 
     spec = config.neuropixels.slay
+    if spec.auto_merge:
+        from ._export.curated import load_phy_results
+
+        phy = load_phy_results(results_dir)
+        if phy.curated:
+            raise ValueError(
+                f"cannot auto-merge {results_dir}: its clusters were already labelled in "
+                "Phy, and a merge would drop their labels. Set neuropixels.slay.auto_merge: "
+                "false to get suggestions only"
+            )
     pairs = _slay.compute_pair_scores(
         results_dir,
         min_similarity=spec.min_similarity,
@@ -1661,8 +1685,41 @@ def propose_merges(config: SessionConfig, system: str) -> MergeProposals | None:
         ccg_weight=spec.ccg_weight,
         refractory_weight=spec.refractory_weight,
     )
-    groups = _slay.group_pairs(pairs, spec.score_threshold)
-    rows = _slay.label_clusters(groups, pairs)
+    merged: dict[int, list[int]] = {}
+    merges: list[dict[str, Any]] = []
+    left = pairs
+    if spec.auto_merge:
+        clusters, merged = _slay.merge_clusters(
+            phy.spike_clusters, _slay.group_pairs(pairs, spec.auto_merge_threshold)
+        )
+        left = _slay.collapse_pairs(pairs, merged)
+        merges = [
+            {
+                "cluster": cluster,
+                "replaces": members,
+                "n_spikes": int((clusters == cluster).sum()),
+                "n_coincident": _slay.count_coincident(
+                    phy.spike_samples, phy.spike_clusters, members, phy.fs
+                ),
+            }
+            for cluster, members in merged.items()
+        ]
+    groups = _slay.group_pairs(left, spec.score_threshold)
+    rows = _slay.label_clusters(groups, left)
+
+    if merged:
+        # Written whole, then swapped in: a write cut short leaves Kilosort's.
+        partial = results_dir / "spike_clusters.npy.partial"
+        with open(partial, "wb") as handle:
+            np.save(handle, clusters)
+        partial.replace(results_dir / "spike_clusters.npy")
+        for merge in merges:
+            log.info(
+                "merged clusters %s into %d: %d spikes, %d of them within %g ms of "
+                "another member's (kept, so counted twice)",
+                merge["replaces"], merge["cluster"], merge["n_spikes"],
+                merge["n_coincident"], _slay.COINCIDENT_MS,
+            )
 
     for column, position in zip(_SLAY_COLUMNS, (1, 2)):
         path = results_dir / f"cluster_{column}.tsv"
@@ -1675,11 +1732,15 @@ def propose_merges(config: SessionConfig, system: str) -> MergeProposals | None:
         "created": datetime.now().astimezone().isoformat(timespec="seconds"),
         "spikeinterface": version("spikeinterface"),
         "settings": {**settings, "ccg_window_ms": _slay.CCG_WINDOW_MS,
-                     "ccg_bin_ms": _slay.CCG_BIN_MS},
+                     "ccg_bin_ms": _slay.CCG_BIN_MS,
+                     "coincident_ms": _slay.COINCIDENT_MS},
+        "merged": merges,
         "groups": groups,
         "pairs": pairs,
     }, indent=2), encoding="utf-8")
-    return MergeProposals(results_dir=results_dir, groups=groups, n_scored=len(pairs))
+    return MergeProposals(
+        results_dir=results_dir, groups=groups, n_scored=len(pairs), merged=merged
+    )
 
 
 def _sort_timing(

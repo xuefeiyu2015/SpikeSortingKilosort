@@ -374,12 +374,17 @@ BLACKROCK_PREPROCESS = PreprocessSpec(method="spikeinterface", phase_shift=False
 class SlaySpec:
     """Merge suggestions (SLAy) for Phy: ``pipeline.propose_merges``.
 
-    A suggestion is a label in Phy and nothing more -- no spike changes cluster.
+    A suggestion is a label in Phy and nothing more. Only ``auto_merge`` moves
+    spikes to another cluster.
     """
 
     #: Suggest after every sort. ``--slay`` turns it on for one run, on a
     #: sorting that already exists.
-    propose_merges: bool = False
+    propose_merges: bool = True
+    #: Merge the pairs scoring above ``auto_merge_threshold`` instead of only
+    #: suggesting them. The rest are still suggested.
+    auto_merge: bool = False
+    auto_merge_threshold: float = 0.7
     #: Template similarity (0-1) a pair needs before it is scored at all.
     min_similarity: float = 0.4
     #: Peak channels farther apart than this are never one unit.
@@ -394,14 +399,20 @@ class SlaySpec:
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "SlaySpec":
         data = data or {}
-        wanted = data.get("propose_merges", cls.propose_merges)
-        if not isinstance(wanted, bool):
+        switches = {
+            name: data.get(name, getattr(cls, name)) for name in ("propose_merges", "auto_merge")
+        }
+        for name, wanted in switches.items():
+            if not isinstance(wanted, bool):
+                raise ValueError(f"neuropixels.slay.{name} must be true or false, got {wanted!r}")
+        if switches["auto_merge"] and not switches["propose_merges"]:
             raise ValueError(
-                f"neuropixels.slay.propose_merges must be true or false, got {wanted!r}"
+                "neuropixels.slay.auto_merge is true but propose_merges is false, so nothing "
+                "would be scored or merged -- set propose_merges: true, or auto_merge: false"
             )
         numbers = {
             f.name: float(data.get(f.name, f.default))
-            for f in fields(cls) if f.name != "propose_merges"
+            for f in fields(cls) if f.name not in switches
         }
         if not 0 <= numbers["min_similarity"] <= 1:
             raise ValueError(
@@ -411,7 +422,13 @@ class SlaySpec:
         for name in ("max_distance_um", "ccg_weight", "refractory_weight"):
             if numbers[name] < 0:
                 raise ValueError(f"neuropixels.slay.{name} cannot be negative")
-        return cls(propose_merges=wanted, **numbers)
+        if switches["auto_merge"] and numbers["auto_merge_threshold"] < numbers["score_threshold"]:
+            raise ValueError(
+                f"neuropixels.slay.auto_merge_threshold ({numbers['auto_merge_threshold']:g}) is "
+                f"below score_threshold ({numbers['score_threshold']:g}): pairs not good enough "
+                "to suggest would be merged"
+            )
+        return cls(**switches, **numbers)
 
 
 

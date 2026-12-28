@@ -45,10 +45,11 @@ length, and exits non-zero if any is missing or short. It writes only to
 
 ``--slay`` sorts nothing either: it runs SLAy on the sorting already there and
 labels the clusters that look like one split unit, as the columns ``slay`` and
-``slay_score`` in Phy. It merges nothing, needs no GPU and no recording, and has
+``slay_score`` in Phy. It merges nothing unless the session says
+``neuropixels.slay.auto_merge: true``, needs no GPU and no recording, and has
 to run before clusters are merged or split in Phy. Close Phy first, it reads the
-columns when it opens. ``neuropixels.slay.propose_merges: true`` does the same
-after every sort:
+columns when it opens. ``neuropixels.slay.propose_merges: true``, the default,
+does the same after every sort:
 
     python run_sorting_pipeline.py --config <session> --slay
 """
@@ -103,7 +104,8 @@ def main() -> int:
         "--slay",
         action="store_true",
         help="only suggest merges (SLAy) on the Neuropixels sorting already there, as "
-        "a 'slay' column in Phy; preprocesses, sorts and merges nothing. Settings: "
+        "a 'slay' column in Phy; preprocesses and sorts nothing, and merges only if "
+        "neuropixels.slay.auto_merge is true. Settings: "
         "neuropixels.slay in the session",
     )
     parser.add_argument(
@@ -167,7 +169,7 @@ def _exam(config) -> int:
 
 
 def _suggest_merges(config) -> int:
-    """SLAy on each probe's existing sorting; nothing is sorted or merged."""
+    """SLAy on each probe's existing sorting; nothing is sorted."""
     run = Runner(config)
     print()
     suggested = []
