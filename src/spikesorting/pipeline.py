@@ -53,6 +53,7 @@ from typing import Any
 
 import numpy as np
 
+from . import _numba_cache
 from ._config import (  # noqa: F401  (re-exported: the config verb and its types)
     MachineProfile,
     OutputPaths,
@@ -386,6 +387,7 @@ def preprocess(config: SessionConfig, system: str) -> Binary | None:
     calls this itself, so running it first only splits the work into two steps.
     """
     _check(system)
+    _numba_cache.use_cache_dir(config.cache_dir)
     if not getattr(config, f"sorts_{system}"):
         return None
     _check_input_reachable(config, system)
@@ -447,6 +449,7 @@ def exam_sync(config: SessionConfig, system: str) -> SyncExam | None:
     from ._sync import edge_check
 
     _check(system)
+    _numba_cache.use_cache_dir(config.cache_dir)
     if skip_reason(config, exam_sync, system):
         return None
     if system == "neuropixels":
@@ -1484,6 +1487,7 @@ def sort_with_kilosort(
     map, binary, settings -- and sorts nothing.
     """
     _check(system)
+    _numba_cache.use_cache_dir(config.cache_dir)
     if not getattr(config, f"sorts_{system}"):
         return None
 
@@ -1644,6 +1648,7 @@ def propose_merges(config: SessionConfig, system: str) -> MergeProposals | None:
     ``None`` when ``neuropixels.slay.propose_merges`` is false, and for Blackrock.
     """
     _check(system)
+    _numba_cache.use_cache_dir(config.cache_dir)
     if skip_reason(config, propose_merges, system):
         return None
 
@@ -2480,6 +2485,7 @@ def extract_sync(config: SessionConfig, system: str) -> Any | None:
     or deleted, so the edges already written stay usable.
     """
     _check(system)
+    _numba_cache.use_cache_dir(config.cache_dir)
     if not config.has_data(system):
         return None
 
@@ -4840,6 +4846,7 @@ def export_waveforms(
     warning rather than a failure.
     """
     _check(system)
+    _numba_cache.use_cache_dir(config.cache_dir)
     if not config.has_data(system):
         return None
 
@@ -5063,6 +5070,7 @@ def export_results(
     Returns ``None`` when that system has no sorting output.
     """
     _check(system)
+    _numba_cache.use_cache_dir(config.cache_dir)
     from ._export import final
     from ._export.curated import load_phy_results, select_units
     from ._plots import summary as plots

@@ -23,6 +23,16 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 
 
+@pytest.fixture(autouse=True)
+def _own_numba_cache(monkeypatch):
+    """The verbs set NUMBA_CACHE_DIR for the process; each test starts and ends without."""
+    monkeypatch.setenv("NUMBA_CACHE_DIR", "")
+    monkeypatch.delenv("NUMBA_CACHE_DIR")
+    config = sys.modules.get("numba.core.config")
+    if config is not None:
+        monkeypatch.setattr(config, "CACHE_DIR", config.CACHE_DIR)
+
+
 @pytest.fixture
 def fs() -> float:
     return 30000.0
