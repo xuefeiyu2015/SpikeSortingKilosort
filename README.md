@@ -18,7 +18,7 @@ run_sorting_pipeline.py             →           phy template-gui  →  run_exp
 | missing a channel map (`probe_file`) | **[Extra 1](#extra-1--probe-files-channel-maps)** |
 | staring at a `[--]` skipped or `[!!]` failed line | **[Extra 2](#extra-2--when-a-stage-skips-or-fails)** |
 
-Six notebooks sit alongside the steps below, in `notebooks/`:
+Seven notebooks sit alongside the steps below, in `notebooks/`:
 
 - **`step1_run_sorting_stepbystep.ipynb`** and **`step2_run_export_stepbystep.ipynb`**
   — if you want to understand what each step of the pipeline actually does,
@@ -39,6 +39,10 @@ Six notebooks sit alongside the steps below, in `notebooks/`:
   multi-units (`mua`), which channels they sit on, their firing rates, a few random
   examples, and (when the LFP was exported) LFP traces and their spectrogram over
   a window you set.
+- **`step5_rf_map.ipynb`** — the visual receptive field of every exported unit, with
+  visual and memory saccade PSTHs around it, and where on the screen the RFs of all
+  units overlap most. Needs the JLab loader's trials table; saves to
+  `export/figures/RF/`.
 - **`build_probe_config.ipynb`** — builds or inspects a channel map by hand.
   **Not needed in most cases**: a Neuropixels map comes from the run's own
   `.meta`, and a Utah array's comes from its `.cmp`. See
