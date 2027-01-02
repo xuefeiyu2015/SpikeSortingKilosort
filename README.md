@@ -41,8 +41,9 @@ Seven notebooks sit alongside the steps below, in `notebooks/`:
   a window you set.
 - **`step5_rf_map.ipynb`** — the visual receptive field of every exported unit, with
   visual and memory saccade PSTHs around it, and where on the screen the RFs of all
-  units overlap most. Needs the JLab loader's trials table; saves to
-  `export/figures/RF/`.
+  units overlap most. The trials come from the comments in the raw `.nev`, read with
+  [JLab_Python](https://github.com/xuefeiyu2015/JLab_Python) cloned beside this repo
+  (or from a trials table you name). Saves to `export/figures/RF/`.
 - **`build_probe_config.ipynb`** — builds or inspects a channel map by hand.
   **Not needed in most cases**: a Neuropixels map comes from the run's own
   `.meta`, and a Utah array's comes from its `.cmp`. See
