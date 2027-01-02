@@ -723,6 +723,10 @@ A few traps that do *not* announce themselves:
 
 - **`cache_dir` must be a local SSD**, never the network share. Kilosort's
   `temp.dat` is the size of the recording.
+- **An env you cannot write to can hang on Windows** while importing
+  SpikeInterface, as numba tries to cache inside it. The pipeline sends numba to
+  `<cache_dir>/numba` instead; set `NUMBA_CACHE_DIR` to choose another folder, or
+  when you import SpikeInterface outside the pipeline.
 - **Two sessions pointed at one directory share every output**, and publishing
   merges rather than clobbers — leaving a blend of two sortings. Point each
   recording at its own folder.

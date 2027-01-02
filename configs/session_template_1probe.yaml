@@ -60,8 +60,6 @@ blackrock:
   # synchronization as an independent check -- see "OneBox analog".
   analog_file: "{blackrock_dir}/NSP-Athos_001.ns2"
   analog_inputs: {eye_x: 1, eye_y: 2, pupil: 3, photodiode: 4}   # ainp<n> on the NSP
-  nsp_frontend_channels: 32   # electrode channels on this NSP: its analog inputs
-                              # are numbered after them -- see "Sync channels"
   probe_file: null       # ...so no channel map is needed, or looked for.
                          # An array's .cmp goes here too -- see "Probes".
   # ...and no kilosort: block either: those settings describe how to sort an
@@ -103,6 +101,15 @@ neuropixels:
                          #   For chewing/licking/cable artifacts -- see "Preprocessing"
     phase_shift: true    # ADC multiplexing correction (CatGT tshift)
     motion: dredge       # DREDge, before Kilosort; or medicine (pip install medicine-neuro), dredge_fast, ..., null -- see "Preprocessing"
+  slay:                  # which clusters to suggest merging in Phy -- see "Merge suggestions"
+    propose_merges: true     # after every sort; --slay runs it on a sorting already there
+    auto_merge: false        # true = MERGE the pairs above auto_merge_threshold, not only suggest them
+    auto_merge_threshold: 0.7    # stricter than score_threshold; read only when auto_merge is true
+    min_similarity: 0.4      # template similarity (0-1) a pair needs to be scored at all
+    max_distance_um: 100     # between the two peak channels
+    score_threshold: 0.5     # suggest above this; higher = fewer suggestions
+    ccg_weight: 0.25         # what cross-correlogram structure adds to the score
+    refractory_weight: 1.0   # what a refractory violation takes away
   kilosort:                    # every Kilosort parameter, stated -- see "Kilosort settings"
     # ---- this session ----
     bad_channels: []             # dead sites, as recording channel numbers -- see "Bad channels"
@@ -537,15 +544,32 @@ kilosort: {}
 #   recent), the sort stops at once naming it: delete that line.
 #   `run_sorting_pipeline.py --dry-run` makes the same check without a GPU.
 #
+# Merge suggestions
+#   slay runs SLAy (Koukuntla et al. 2025, SpikeInterface's version) on
+#   Kilosort's output and labels clusters that look like one unit split in two:
+#   the same m01, m02, ... in Phy's "slay" column, with the score beside it.
+#   With auto_merge: false nothing is merged, and the good/mua/noise labels and
+#   the export are unaffected. On a sorting that already exists, without sorting again:
+#     python run_sorting_pipeline.py --config <session> --slay
+#   Run it before merging or splitting in Phy (after that it refuses), with Phy
+#   closed: Phy reads the column when it opens. A new run replaces the last one.
+#     score = similarity + ccg_weight * ccg - refractory_weight * refractory
+#   slay.json beside the sorting lists every pair scored, near misses included,
+#   which is what to look at when choosing score_threshold.
+#   auto_merge: true merges the pairs above auto_merge_threshold as Phy would (a
+#   new cluster id, unlabelled until you label it) and suggests the rest. --slay
+#   follows it too. slay.json lists each merge, with how many spikes both halves
+#   had caught (n_coincident: kept, so counted twice). It refuses a sorting
+#   already labelled in Phy. To undo every merge, before curating: copy
+#   spike_templates.npy over spike_clusters.npy.
+#
 # Sync channels
 #   sync_1hz_input / burst_input are the analog inputs the cables go into, as
-#   labelled on the NSP: ainp7 -> 7. The .ns5 header lists each channel by an
-#   ID, and the NSP numbers its analog inputs after its front-end (electrode)
-#   channels, so the ID is nsp_frontend_channels + input: ainp7 is 39 on a
-#   32-channel NSP and 135 on a 128-channel one. The count is a property of the
-#   rig, not the session. The reader also checks that the channel with that ID
-#   is named ainp<n>, so a wrong count stops with the count the file implies
-#   rather than reading another channel.
+#   labelled on the NSP: ainp7 -> 7. The file's header gives the connector pin of
+#   each channel, which is that number, so nothing else has to be stated: not
+#   the channel ID (ainp7 is 39 on a 32-channel NSP and 135 on a 128-channel
+#   one), and not the name, which can be changed in Central. An input the file
+#   did not save stops the run and lists the ones it has.
 #   analog_inputs (the .ns2 copies of the OneBox channels) are numbered the
 #   same way and found the same way, never by their place in the file: an
 #   input switched off in Central would otherwise shift every one after it.

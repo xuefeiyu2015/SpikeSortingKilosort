@@ -47,12 +47,13 @@ import ast
 import json
 import logging
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from . import _numba_cache
 from ._config import (  # noqa: F401  (re-exported: the config verb and its types)
     MachineProfile,
     OutputPaths,
@@ -75,6 +76,7 @@ __all__ = [
     "setup_probe",
     "preprocess",
     "sort_with_kilosort",
+    "propose_merges",
     "extract_sync",
     "extract_lfp",
     "extract_analog",
@@ -121,6 +123,7 @@ def skip_reason(config: SessionConfig, verb: Any, system: str | None = None) -> 
         "setup_probe",
         "preprocess",
         "sort_with_kilosort",
+        "propose_merges",
         "extract_sync",
         "extract_lfp",
         "extract_analog",
@@ -144,6 +147,12 @@ def skip_reason(config: SessionConfig, verb: Any, system: str | None = None) -> 
             # Utah array. The flag with no spike_file is refused at load, so
             # there is no third answer here -- see _config._reject_sorting_nothing.
             return f"kilosort_on_{system} is false"
+
+    if name == "propose_merges":
+        if system == "blackrock":
+            return "merge suggestions (SLAy) are for Neuropixels only"
+        if not config.neuropixels.slay.propose_merges:
+            return "neuropixels.slay.propose_merges is false"
 
     if name == "extract_lfp":
         if system == "blackrock":
@@ -378,6 +387,7 @@ def preprocess(config: SessionConfig, system: str) -> Binary | None:
     calls this itself, so running it first only splits the work into two steps.
     """
     _check(system)
+    _numba_cache.use_cache_dir(config.cache_dir)
     if not getattr(config, f"sorts_{system}"):
         return None
     _check_input_reachable(config, system)
@@ -439,6 +449,7 @@ def exam_sync(config: SessionConfig, system: str) -> SyncExam | None:
     from ._sync import edge_check
 
     _check(system)
+    _numba_cache.use_cache_dir(config.cache_dir)
     if skip_reason(config, exam_sync, system):
         return None
     if system == "neuropixels":
@@ -1476,6 +1487,7 @@ def sort_with_kilosort(
     map, binary, settings -- and sorts nothing.
     """
     _check(system)
+    _numba_cache.use_cache_dir(config.cache_dir)
     if not getattr(config, f"sorts_{system}"):
         return None
 
@@ -1581,6 +1593,159 @@ def sort_with_kilosort(
     )
     _write_run_info(config, system, result, kwargs, timing, sync_edges)
     return result
+
+
+@dataclass
+class MergeProposals:
+    """The clusters :func:`propose_merges` suggests merging, group by group."""
+
+    results_dir: Path
+    groups: list[list[int]]
+    #: How many pairs were similar and close enough to be scored.
+    n_scored: int
+    #: What ``slay.auto_merge`` merged: new cluster id -> the ones it replaced.
+    merged: dict[int, list[int]] = field(default_factory=dict)
+
+    def summary(self) -> str:
+        done = ""
+        if self.merged:
+            n_before = sum(len(members) for members in self.merged.values())
+            done = f"MERGED {n_before} clusters into {len(self.merged)} (see slay.json); "
+        if not self.groups:
+            return f"{done}no merges suggested ({self.n_scored} pairs scored) -> {self.results_dir}"
+        n_clusters = sum(len(g) for g in self.groups)
+        return (
+            f"{done}{len(self.groups)} merges suggested, {n_clusters} clusters "
+            f"({self.n_scored} pairs scored): column 'slay' in Phy -> {self.results_dir}"
+        )
+
+
+#: What :func:`propose_merges` writes: two columns for Phy, and the record.
+_SLAY_COLUMNS = ("slay", "slay_score")
+
+
+def propose_merges(config: SessionConfig, system: str) -> MergeProposals | None:
+    """Label clusters that look like one split unit, for Phy.
+
+    Runs SLAy (SpikeInterface's version) on the Kilosort output already in
+    ``<system>_dir/<export_folder_name>/`` and writes, beside it,
+    ``cluster_slay.tsv`` and ``cluster_slay_score.tsv`` -- which Phy shows as two
+    more columns -- and ``slay.json``, the settings and every pair scored.
+    Neither column is ``group``, so labels and the export are unaffected.
+
+    Merges nothing unless ``neuropixels.slay.auto_merge`` is true. Then the
+    groups scoring above ``auto_merge_threshold`` are merged the way Phy does
+    it -- a new cluster id in ``spike_clusters.npy``, no label -- and what is
+    left is suggested. ``slay.json`` lists each merge; Kilosort's own clusters
+    stay in ``spike_templates.npy``, so copying that over ``spike_clusters.npy``
+    undoes them all. A sorting already labelled in Phy is not merged: the
+    labels name clusters that would be gone.
+
+    Needs no recording and no GPU, so it runs on any earlier sorting, but only
+    one whose clusters Phy has not merged or split: after that the ids no longer
+    name Kilosort's templates. Running again replaces the last suggestions.
+
+    ``None`` when ``neuropixels.slay.propose_merges`` is false, and for Blackrock.
+    """
+    _check(system)
+    _numba_cache.use_cache_dir(config.cache_dir)
+    if skip_reason(config, propose_merges, system):
+        return None
+
+    from dataclasses import asdict
+    from datetime import datetime
+    from importlib.metadata import version
+
+    from . import _slay
+
+    results_dir = config.paths.sorted_for(system)
+    needed = ("spike_times.npy", "spike_clusters.npy", "spike_templates.npy", "templates.npy")
+    missing = [name for name in needed if not (results_dir / name).exists()]
+    if missing:
+        raise FileNotFoundError(
+            f"no finished sorting in {results_dir} (missing {', '.join(missing)}): sort first"
+        )
+    problem = _slay.untouched_problem(results_dir)
+    if problem:
+        raise ValueError(
+            f"cannot suggest merges for {results_dir}: {problem}. Suggestions are "
+            "made before curation; re-sort to get them"
+        )
+
+    spec = config.neuropixels.slay
+    if spec.auto_merge:
+        from ._export.curated import load_phy_results
+
+        phy = load_phy_results(results_dir)
+        if phy.curated:
+            raise ValueError(
+                f"cannot auto-merge {results_dir}: its clusters were already labelled in "
+                "Phy, and a merge would drop their labels. Set neuropixels.slay.auto_merge: "
+                "false to get suggestions only"
+            )
+    pairs = _slay.compute_pair_scores(
+        results_dir,
+        min_similarity=spec.min_similarity,
+        max_distance_um=spec.max_distance_um,
+        ccg_weight=spec.ccg_weight,
+        refractory_weight=spec.refractory_weight,
+    )
+    merged: dict[int, list[int]] = {}
+    merges: list[dict[str, Any]] = []
+    left = pairs
+    if spec.auto_merge:
+        clusters, merged = _slay.merge_clusters(
+            phy.spike_clusters, _slay.group_pairs(pairs, spec.auto_merge_threshold)
+        )
+        left = _slay.collapse_pairs(pairs, merged)
+        merges = [
+            {
+                "cluster": cluster,
+                "replaces": members,
+                "n_spikes": int((clusters == cluster).sum()),
+                "n_coincident": _slay.count_coincident(
+                    phy.spike_samples, phy.spike_clusters, members, phy.fs
+                ),
+            }
+            for cluster, members in merged.items()
+        ]
+    groups = _slay.group_pairs(left, spec.score_threshold)
+    rows = _slay.label_clusters(groups, left)
+
+    if merged:
+        # Written whole, then swapped in: a write cut short leaves Kilosort's.
+        partial = results_dir / "spike_clusters.npy.partial"
+        with open(partial, "wb") as handle:
+            np.save(handle, clusters)
+        partial.replace(results_dir / "spike_clusters.npy")
+        for merge in merges:
+            log.info(
+                "merged clusters %s into %d: %d spikes, %d of them within %g ms of "
+                "another member's (kept, so counted twice)",
+                merge["replaces"], merge["cluster"], merge["n_spikes"],
+                merge["n_coincident"], _slay.COINCIDENT_MS,
+            )
+
+    for column, position in zip(_SLAY_COLUMNS, (1, 2)):
+        path = results_dir / f"cluster_{column}.tsv"
+        path.unlink(missing_ok=True)
+        if rows:  # no suggestion, no column
+            lines = [f"cluster_id\t{column}", *(f"{row[0]}\t{row[position]}" for row in rows)]
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    settings = {k: v for k, v in asdict(spec).items() if k != "propose_merges"}
+    (results_dir / "slay.json").write_text(json.dumps({
+        "created": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "spikeinterface": version("spikeinterface"),
+        "settings": {**settings, "ccg_window_ms": _slay.CCG_WINDOW_MS,
+                     "ccg_bin_ms": _slay.CCG_BIN_MS,
+                     "coincident_ms": _slay.COINCIDENT_MS},
+        "merged": merges,
+        "groups": groups,
+        "pairs": pairs,
+    }, indent=2), encoding="utf-8")
+    return MergeProposals(
+        results_dir=results_dir, groups=groups, n_scored=len(pairs), merged=merged
+    )
 
 
 def _sort_timing(
@@ -1690,7 +1855,7 @@ def _work_dir(config: SessionConfig, system: str) -> Path | None:
 
 
 _PREVIOUS_CURATION = (
-    ".phy", "phy.log", "cluster_*.tsv",
+    ".phy", "phy.log", "cluster_*.tsv", "slay.json",
     # drift figures of the old sort: Kilosort's own (nblocks > 0) and the ones
     # copied from preprocessed/motion_<preset>/ (a SpikeInterface preset) -- a re-sort
     # that makes neither must not leave the old ones describing it
@@ -2320,6 +2485,7 @@ def extract_sync(config: SessionConfig, system: str) -> Any | None:
     or deleted, so the edges already written stay usable.
     """
     _check(system)
+    _numba_cache.use_cache_dir(config.cache_dir)
     if not config.has_data(system):
         return None
 
@@ -3439,7 +3605,7 @@ def _cycle_from_behaviour(
         onebox = _onebox_analog(config)
         br = analog.open_blackrock_analog(
             brk.analog_file, {n: brk.analog_inputs[n] for n in shared},
-            brk.nsp_frontend_channels, gap_tolerance_ms=brk.gap_tolerance_ms,
+            gap_tolerance_ms=brk.gap_tolerance_ms,
             tolerance_s=config.alignment_tolerance_s,
         )
     except (OSError, ValueError, KeyError) as error:
@@ -4081,7 +4247,7 @@ def _independent_checks(config: SessionConfig) -> list[dict[str, Any]]:
     onebox = _replace(onebox, slope=onebox_map.slope, intercept=onebox_map.intercept)
     try:
         br = analog.open_blackrock_analog(
-            brk.analog_file, brk.analog_inputs, brk.nsp_frontend_channels,
+            brk.analog_file, brk.analog_inputs,
             gap_tolerance_ms=brk.gap_tolerance_ms, tolerance_s=config.alignment_tolerance_s,
         )
     except (OSError, ValueError, KeyError) as error:
@@ -4175,7 +4341,7 @@ def _sync_figure_data(config: SessionConfig) -> dict[str, Any] | None:
     if onebox is not None and brk.analog_file is not None and brk.analog_inputs:
         try:
             br = analog.open_blackrock_analog(
-                brk.analog_file, brk.analog_inputs, brk.nsp_frontend_channels,
+                brk.analog_file, brk.analog_inputs,
                 gap_tolerance_ms=brk.gap_tolerance_ms, tolerance_s=config.alignment_tolerance_s)
         except (OSError, ValueError, KeyError) as error:
             log.info("sync figure without the .ns2: %s", error)
@@ -4680,6 +4846,7 @@ def export_waveforms(
     warning rather than a failure.
     """
     _check(system)
+    _numba_cache.use_cache_dir(config.cache_dir)
     if not config.has_data(system):
         return None
 
@@ -4903,6 +5070,7 @@ def export_results(
     Returns ``None`` when that system has no sorting output.
     """
     _check(system)
+    _numba_cache.use_cache_dir(config.cache_dir)
     from ._export import final
     from ._export.curated import load_phy_results, select_units
     from ._plots import summary as plots

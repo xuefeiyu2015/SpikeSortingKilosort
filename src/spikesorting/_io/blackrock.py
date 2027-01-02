@@ -341,45 +341,58 @@ def _channel_table(reader: Any) -> np.ndarray:
     return reader.header["signal_channels"]
 
 
-def stream_for_analog_input(
-    reader: Any, analog_input: int, frontend_channels: int, seg_index: int = 0
-) -> BlackrockStream:
-    """Analog input ``ainp<analog_input>``, found by the ID it must have.
+#: The connector an NSP's analog inputs report in the NSx header, whatever the
+#: number of electrode channels before them (seen with 16, 32 and 128).
+_ANALOG_INPUT_CONNECTOR = 9
 
-    The NSP numbers its analog inputs after its front-end channels, so the ID
-    is ``frontend_channels + analog_input``. That ID is looked up exactly -- no
-    name or position fallback -- and the channel found must be named
-    ``ainp<analog_input>`` when the file names its inputs that way. A wrong
-    front-end count therefore stops, naming the count the file implies, rather
-    than reading whichever channel happens to hold that ID.
+
+def _connector_and_pin(reader: Any, row: Any) -> tuple[int, int] | None:
+    """Where one channel is plugged in, or None for a header that does not say."""
+    header = getattr(reader, "_nsx_ext_header", {}).get(int(row["stream_id"]))
+    fields = getattr(getattr(header, "dtype", None), "names", None) or ()
+    if "physical_connector" not in fields or "connector_pin" not in fields:
+        return None  # spec 2.1
+    entry = header[list(header["electrode_id"]).index(int(row["id"]))]
+    return int(entry["physical_connector"]), int(entry["connector_pin"])
+
+
+def stream_for_analog_input(
+    reader: Any, analog_input: int, seg_index: int = 0
+) -> BlackrockStream:
+    """Analog input ``ainp<analog_input>``, found by where it is plugged in.
+
+    The NSx header gives every channel's connector and pin, and an analog
+    input's pin is its number. The channel ID is not: it counts on from however
+    many electrode channels the NSP has, so ainp1 is 17, 33 or 129. Neither is
+    the name, which can be changed in Central. A header without pins (spec 2.1)
+    is read by the exact name ``ainp<n>``. Never by position in the file, which
+    shifts when an input is switched off.
     """
     channels = _channel_table(reader)
-    wanted_id = str(int(frontend_channels) + int(analog_input))
-    wanted_name = f"ainp{int(analog_input)}"
-    ids = [str(row["id"]) for row in channels]
-    names = [str(row["name"]).strip().lower() for row in channels]
-    listing = ", ".join(f"{i} ({n})" for i, n in zip(ids, names))
+    wanted = f"ainp{int(analog_input)}"
+    names = [str(row["name"]).strip().strip("\x00") for row in channels]
+    places = [_connector_and_pin(reader, row) for row in channels]
 
-    def implied(index: int) -> str:
-        count = int(ids[index]) - int(analog_input)
-        return f"{wanted_name} is ID {ids[index]} in this file, so nsp_frontend_channels is {count}"
-
-    by_name = names.index(wanted_name) if wanted_name in names else None
-    if wanted_id not in ids:
-        hint = implied(by_name) if by_name is not None else f"no channel is named {wanted_name}"
+    matches = [
+        i for i, (name, place) in enumerate(zip(names, places))
+        if (name.lower() == wanted if place is None
+            else place == (_ANALOG_INPUT_CONNECTOR, int(analog_input)))
+    ]
+    listing = ", ".join(
+        f"{row['id']} ({name}" + (")" if place is None
+                                  else f", connector {place[0]} pin {place[1]})")
+        for row, name, place in zip(channels, names, places)
+    )
+    if len(matches) != 1:
+        problem = "is not in this file" if not matches else "matches several channels"
+        raise KeyError(f"{wanted} {problem}, which has: {listing}")
+    name = names[matches[0]]
+    if re.fullmatch(r"ainp\d+", name.lower()) and name.lower() != wanted:
         raise KeyError(
-            f"{wanted_name} should be channel ID {wanted_id} "
-            f"(nsp_frontend_channels {frontend_channels} + input {analog_input}), "
-            f"but the file has: {listing}. {hint}."
+            f"the channel on analog input {analog_input}'s pin is named {name}, not "
+            f"{wanted}, so which input it is cannot be told. The file has: {listing}"
         )
-    index = ids.index(wanted_id)
-    if names[index].startswith("ainp") and names[index] != wanted_name:
-        hint = implied(by_name) if by_name is not None else f"no channel is named {wanted_name}"
-        raise KeyError(
-            f"channel ID {wanted_id} is {names[index]}, not {wanted_name}: "
-            f"nsp_frontend_channels ({frontend_channels}) does not match this NSP. {hint}."
-        )
-    return _stream_at(reader, index, seg_index)
+    return _stream_at(reader, matches[0], seg_index)
 
 
 def _stream_at(reader: Any, index: int, seg_index: int) -> BlackrockStream:

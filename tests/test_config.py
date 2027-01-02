@@ -1637,15 +1637,20 @@ def test_extraction_never_creates_the_recordings_folder(tmp_path):
     assert not session.paths.dir_for("neuropixels").exists()
 
 
-def test_the_sync_channel_id_is_the_front_end_count_plus_the_analog_input():
+def test_the_sync_inputs_are_analog_input_numbers():
     spec = cfg.BlackrockSpec.from_dict({})
-    assert (spec.nsp_frontend_channels, spec.sync_1hz_input, spec.burst_input) == (32, 7, 8)
-    assert spec.channel_id(spec.sync_1hz_input) == 39
-    assert spec.channel_id(spec.burst_input) == 40
-    bigger = cfg.BlackrockSpec.from_dict({"nsp_frontend_channels": 128})
-    assert bigger.channel_id(7) == 135
+    assert (spec.sync_1hz_input, spec.burst_input) == (7, 8)
     with pytest.raises(ValueError, match="ainp<n> with n >= 1"):
         cfg.BlackrockSpec.from_dict({"sync_1hz_input": 0})
+
+
+def test_the_front_end_count_is_retired(tmp_path):
+    body = _TWO_SYSTEMS.replace(
+        'sync_file: "{blackrock_dir}/NSP-Athos_001.ns5"',
+        'sync_file: "{blackrock_dir}/NSP-Athos_001.ns5"\n  nsp_frontend_channels: 32',
+    )
+    with pytest.raises(ValueError, match="retired.*header.*delete the line"):
+        cfg.load_session_config(_write_session(tmp_path, body), "windows_rig", CONFIG_DIR)
 
 
 @pytest.mark.parametrize("key", ["sync_1hz_channel", "burst_channel"])
@@ -1669,7 +1674,6 @@ def test_blackrock_analog_inputs_replace_the_positional_analog_channels(tmp_path
         _write_session(tmp_path, with_inputs), "windows_rig", CONFIG_DIR
     )
     assert session.blackrock.analog_inputs == {"photodiode": 4}
-    assert session.blackrock.channel_id(4) == 36
 
     old = with_inputs.replace("analog_inputs: {photodiode: 4}", "analog_channels: {photodiode: 3}")
     with pytest.raises(ValueError, match="retired.*now analog_inputs"):

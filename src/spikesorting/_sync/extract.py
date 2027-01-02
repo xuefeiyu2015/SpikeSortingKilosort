@@ -576,9 +576,7 @@ def _blackrock_pulses(
         (BR_BURST, spec.burst_input, spec.burst_threshold, 0.0),
     ]
     for name, analog_input, threshold, duration_ms in jobs:
-        stream = blackrock.stream_for_analog_input(
-            reader, analog_input, spec.nsp_frontend_channels
-        )
+        stream = blackrock.stream_for_analog_input(reader, analog_input)
         if stream.n_segments > 1:
             report.note(
                 f"{spec.sync_file.name} has {stream.n_segments} segments (paused recording); "

@@ -39,6 +39,7 @@ __all__ = [
     "BlackrockSpec",
     "NeuropixelsSpec",
     "PreprocessSpec",
+    "SlaySpec",
     "OutputPaths",
     "SessionConfig",
     "load_machine",
@@ -369,6 +370,67 @@ NEUROPIXELS_PREPROCESS = PreprocessSpec()
 BLACKROCK_PREPROCESS = PreprocessSpec(method="spikeinterface", phase_shift=False)
 
 
+@dataclass(frozen=True)
+class SlaySpec:
+    """Merge suggestions (SLAy) for Phy: ``pipeline.propose_merges``.
+
+    A suggestion is a label in Phy and nothing more. Only ``auto_merge`` moves
+    spikes to another cluster.
+    """
+
+    #: Suggest after every sort. ``--slay`` turns it on for one run, on a
+    #: sorting that already exists.
+    propose_merges: bool = True
+    #: Merge the pairs scoring above ``auto_merge_threshold`` instead of only
+    #: suggesting them. The rest are still suggested.
+    auto_merge: bool = False
+    auto_merge_threshold: float = 0.7
+    #: Template similarity (0-1) a pair needs before it is scored at all.
+    min_similarity: float = 0.4
+    #: Peak channels farther apart than this are never one unit.
+    max_distance_um: float = 100.0
+    #: Pairs scoring above this are suggested.
+    score_threshold: float = 0.5
+    #: What the cross-correlogram's structure adds, and what a refractory
+    #: violation takes away (SLAy's k1 and k2).
+    ccg_weight: float = 0.25
+    refractory_weight: float = 1.0
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "SlaySpec":
+        data = data or {}
+        switches = {
+            name: data.get(name, getattr(cls, name)) for name in ("propose_merges", "auto_merge")
+        }
+        for name, wanted in switches.items():
+            if not isinstance(wanted, bool):
+                raise ValueError(f"neuropixels.slay.{name} must be true or false, got {wanted!r}")
+        if switches["auto_merge"] and not switches["propose_merges"]:
+            raise ValueError(
+                "neuropixels.slay.auto_merge is true but propose_merges is false, so nothing "
+                "would be scored or merged -- set propose_merges: true, or auto_merge: false"
+            )
+        numbers = {
+            f.name: float(data.get(f.name, f.default))
+            for f in fields(cls) if f.name not in switches
+        }
+        if not 0 <= numbers["min_similarity"] <= 1:
+            raise ValueError(
+                "neuropixels.slay.min_similarity is a similarity from 0 to 1, "
+                f"got {numbers['min_similarity']:g}"
+            )
+        for name in ("max_distance_um", "ccg_weight", "refractory_weight"):
+            if numbers[name] < 0:
+                raise ValueError(f"neuropixels.slay.{name} cannot be negative")
+        if switches["auto_merge"] and numbers["auto_merge_threshold"] < numbers["score_threshold"]:
+            raise ValueError(
+                f"neuropixels.slay.auto_merge_threshold ({numbers['auto_merge_threshold']:g}) is "
+                f"below score_threshold ({numbers['score_threshold']:g}): pairs not good enough "
+                "to suggest would be merged"
+            )
+        return cls(**switches, **numbers)
+
+
 
 @dataclass(frozen=True)
 class BlackrockSpec:
@@ -395,21 +457,14 @@ class BlackrockSpec:
     #: ``{OneBox label: analog input}`` -- the n of ``ainp<n>`` each copy is
     #: wired into, as labelled on the NSP, the same numbering as
     #: ``sync_1hz_input``/``burst_input`` (and as ``neuropixels.analog_channels``
-    #: gives XA numbers). Found by ID ``nsp_frontend_channels + n`` and checked
-    #: against the ``ainp<n>`` name, never by place in the file, so an input
-    #: switched off in Central cannot shift the others. Labels match the
+    #: gives XA numbers). Found by the connector pin in the file's header,
+    #: never by place in the file, so an input switched off in Central cannot
+    #: shift the others. Labels match the
     #: OneBox's, which is what pairs the two copies.
     analog_inputs: dict[str, int] = field(default_factory=dict)
-    #: How many front-end (electrode) channels the NSP writing ``sync_file`` has.
-    #: It numbers its analog inputs after them -- ``ainp<n>`` is channel ID
-    #: ``nsp_frontend_channels + n`` -- so 32 puts ainp7 at ID 39, and a
-    #: 128-channel NSP puts it at 135. A property of the rig, not the session.
-    nsp_frontend_channels: int = 32
     #: Which analog input (the n of ``ainp<n>``, as labelled on the NSP) carries
-    #: the 1 Hz wave, and which the 14 s burst. :meth:`channel_id` turns one into
-    #: the ID the ``.ns5`` header lists, and the reader checks that channel is
-    #: named ``ainp<n>``, so a wrong front-end count stops rather than reading
-    #: another channel.
+    #: the 1 Hz wave, and which the 14 s burst. The reader finds the channel by
+    #: its connector pin (``_io.blackrock.stream_for_analog_input``).
     sync_1hz_input: int = 7
     burst_input: int = 8
     #: Rising-edge thresholds, in the units returned by the reader (see io.blackrock).
@@ -438,10 +493,6 @@ class BlackrockSpec:
     #: What is done to the signal before Kilosort reads it.
     preprocess: PreprocessSpec = field(default_factory=lambda: BLACKROCK_PREPROCESS)
 
-    def channel_id(self, analog_input: int) -> int:
-        """The NSP channel ID of analog input ``ainp<analog_input>``."""
-        return self.nsp_frontend_channels + int(analog_input)
-
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "BlackrockSpec":
         for key in ("sync_1hz_input", "burst_input"):
@@ -458,7 +509,6 @@ class BlackrockSpec:
                 str(name): int(number)
                 for name, number in (data.get("analog_inputs") or {}).items()
             },
-            nsp_frontend_channels=int(data.get("nsp_frontend_channels", 32)),
             sync_1hz_input=int(data.get("sync_1hz_input", 7)),
             burst_input=int(data.get("burst_input", 8)),
             sync_threshold=float(data.get("sync_threshold", 2.5)),
@@ -552,6 +602,9 @@ class NeuropixelsSpec:
     #: What is done to the signal before Kilosort reads it. One block for every
     #: probe of the session: ``by_probe:`` takes only ``kilosort:``.
     preprocess: PreprocessSpec = field(default_factory=lambda: NEUROPIXELS_PREPROCESS)
+    #: Which clusters to suggest merging in Phy. Neuropixels only: SLAy was made
+    #: for dense probes.
+    slay: SlaySpec = field(default_factory=SlaySpec)
 
     def binaries_by_probe(self) -> dict[int, Path]:
         """``{probe: AP binary}`` for everything this block names.
@@ -607,6 +660,7 @@ class NeuropixelsSpec:
             },
             waveforms=WaveformSpec.from_dict(data.get("waveforms"), WaveformSpec()),
             preprocess=PreprocessSpec.from_dict(data.get("preprocess"), NEUROPIXELS_PREPROCESS),
+            slay=SlaySpec.from_dict(data.get("slay")),
         )
 
 
@@ -1277,6 +1331,7 @@ _BLACKROCK_KEYS = _spec_keys(BlackrockSpec) | {"kilosort"}
 _NEUROPIXELS_KEYS = _spec_keys(NeuropixelsSpec) | {"kilosort"}
 _WAVEFORM_KEYS = _spec_keys(WaveformSpec)
 _PREPROCESS_KEYS = _spec_keys(PreprocessSpec)
+_SLAY_KEYS = _spec_keys(SlaySpec)
 #: All a per-probe block may say. See :attr:`NeuropixelsSpec.by_probe`.
 _BY_PROBE_KEYS = frozenset({"kilosort"})
 
@@ -1293,8 +1348,7 @@ _RENAMED = {"cmp_file": "probe_file"}
 #: ``export_groups`` is closest to ``export_figures``, an unrelated switch.
 _SYNC_BY_INPUT = (
     "the .ns5 sync channels are now named by analog input -- sync_1hz_input / "
-    "burst_input (the n of ainp<n>, e.g. 7 and 8) plus nsp_frontend_channels "
-    "(e.g. 32); the channel ID is their sum -- replace the line"
+    "burst_input (the n of ainp<n>, e.g. 7 and 8) -- replace the line"
 )
 _RETIRED = {
     "sync_1hz_channel": _SYNC_BY_INPUT,
@@ -1304,6 +1358,8 @@ _RETIRED = {
     "(the sync inputs' numbering) -- a file saving ainp1..ainp4 in order turns "
     "{eye_x: 0, ...} into {eye_x: 1, ...}; check the .ns2 header's names",
     "burst_channel": _SYNC_BY_INPUT,
+    "nsp_frontend_channels": "analog inputs are now found by the connector pin in "
+    "the .nsX header, so the electrode count is not needed -- delete the line",
     "export_groups": "the export now keeps every cluster not labelled noise in "
     "Phy, so there is nothing to choose -- delete the line",
     "highpass_hz": "waveforms are now read through Kilosort's own preprocessing, which "
@@ -1350,6 +1406,8 @@ def _reject_unknown_keys(data: dict[str, Any], path: Path) -> None:
         preprocess = block.get("preprocess")
         if isinstance(preprocess, dict):
             scopes.append((f"{system}.preprocess.", preprocess, _PREPROCESS_KEYS))
+        if system == "neuropixels" and isinstance(block.get("slay"), dict):
+            scopes.append((f"{system}.slay.", block["slay"], _SLAY_KEYS))
         # A by_probe: entry takes `kilosort:` and nothing else. Geometry comes
         # from each probe's own .meta and the paths come from the run layout, so
         # a `probe_file:` or `bin_file:` here would be read by nobody.
@@ -1790,10 +1848,14 @@ def _folder_name(value: Any, path: Path) -> str | None:
 def with_overrides(config: SessionConfig, **overrides: Any) -> SessionConfig:
     """Return a copy of ``config`` with fields replaced (CLI flag support).
 
-    ``waveforms=`` is the one nested case: it holds ``WaveformSpec`` keys and is
-    applied to *both* systems, since a flag says what this run should do rather
-    than which band a system recorded.
+    Two are nested. ``waveforms=`` holds ``WaveformSpec`` keys and is applied to
+    *both* systems, since a flag says what this run should do rather than which
+    band a system recorded. ``slay=`` holds ``SlaySpec`` keys, Neuropixels only.
     """
+    slay = overrides.pop("slay", None)
+    if slay:
+        npx = config.neuropixels
+        config = replace(config, neuropixels=replace(npx, slay=replace(npx.slay, **slay)))
     waveforms = overrides.pop("waveforms", None)
     if waveforms:
         config = replace(

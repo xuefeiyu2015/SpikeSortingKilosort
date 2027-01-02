@@ -42,6 +42,16 @@ length, and exits non-zero if any is missing or short. It writes only to
 ``<neuropixels_dir>/<export_folder_name>/sync_exam/``, so it is safe at any point:
 
     python run_sorting_pipeline.py --config <session> --sync-exam
+
+``--slay`` sorts nothing either: it runs SLAy on the sorting already there and
+labels the clusters that look like one split unit, as the columns ``slay`` and
+``slay_score`` in Phy. It merges nothing unless the session says
+``neuropixels.slay.auto_merge: true``, needs no GPU and no recording, and has
+to run before clusters are merged or split in Phy. Close Phy first, it reads the
+columns when it opens. ``neuropixels.slay.propose_merges: true``, the default,
+does the same after every sort:
+
+    python run_sorting_pipeline.py --config <session> --slay
 """
 
 from __future__ import annotations
@@ -91,21 +101,38 @@ def main() -> int:
         "and sorts nothing, and changes nothing the pipeline reads",
     )
     parser.add_argument(
+        "--slay",
+        action="store_true",
+        help="only suggest merges (SLAy) on the Neuropixels sorting already there, as "
+        "a 'slay' column in Phy; preprocesses and sorts nothing, and merges only if "
+        "neuropixels.slay.auto_merge is true. Settings: "
+        "neuropixels.slay in the session",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="report the map, the preprocessing, the binary and the settings for "
         "each stream; write and sort nothing",
     )
     args = parser.parse_args()
+    if args.slay:
+        if args.dry_run or args.sync_exam:
+            parser.error("--slay runs on its own: not with --dry-run or --sync-exam")
+        if args.system == "blackrock":
+            parser.error("--slay is for Neuropixels only")
     log_pipeline_messages()
 
     # Everything printed from here on is also kept, and saved as
     # <system>_dir/<export_folder_name>/logs/sorting_<start>_<machine>.log. A dry run
     # changes nothing, so it leaves no log either.
-    run_log = None if args.dry_run else RunLog("sync_exam" if args.sync_exam else "sorting")
+    kind = "sync_exam" if args.sync_exam else "slay" if args.slay else "sorting"
+    run_log = None if args.dry_run else RunLog(kind)
     config = None
     try:
-        config = load(args)
+        # SLAy reads the sorting, so the recording may be away.
+        config = load(args, require_inputs=not args.slay)
+        if args.slay:
+            return _suggest_merges(config)
         return _exam(config) if args.sync_exam else _sort(args, config)
     finally:
         _save_log(run_log, config)
@@ -141,6 +168,25 @@ def _exam(config) -> int:
     return code
 
 
+def _suggest_merges(config) -> int:
+    """SLAy on each probe's existing sorting; nothing is sorted."""
+    run = Runner(config)
+    print()
+    suggested = []
+    for tag, probe_config in config.per_probe():
+        label = "neuropixels" if tag is None else f"neuropixels {tag}"
+        if run(ss.propose_merges, probe_config, "neuropixels",
+               system="neuropixels", label=label, config=probe_config) is not None:
+            suggested.append(probe_config)
+    code = run.finish("merge suggestions")
+    if suggested:
+        print("\nTo review them, sort Phy's cluster view by 'slay':")
+        print("    conda activate phy")
+        for probe_config in suggested:
+            print(f"    phy template-gui {shell_arg(probe_config.paths.sorted_np / 'params.py')}")
+    return code
+
+
 def _sort(args, config) -> int:
     run = Runner(config)
     print()
@@ -161,7 +207,7 @@ def _sort(args, config) -> int:
                 label=label,
                 config=probe_config,
             )
-        run(
+        result = run(
             ss.sort_with_kilosort,
             probe_config,
             "neuropixels",
@@ -170,6 +216,18 @@ def _sort(args, config) -> int:
             label=label,
             config=probe_config,
         )
+        # Labels for Phy, on the sort just made. An extra: a finished sort is
+        # not a failed run because the suggestions could not be made.
+        if result is not None and not args.dry_run:
+            run(
+                ss.propose_merges,
+                probe_config,
+                "neuropixels",
+                system="neuropixels",
+                label=label,
+                config=probe_config,
+                optional=True,
+            )
 
     # Once, whatever the probes: there is one Utah array, on one recording.
     if not args.dry_run:
